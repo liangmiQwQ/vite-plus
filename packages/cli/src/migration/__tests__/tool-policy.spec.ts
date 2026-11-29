@@ -1,9 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
 import { rewriteScripts } from '../../../binding/index.js';
-import { readRulesYaml } from '../migrator.ts';
-import type { DependencyBag } from '../migrator/shared.ts';
-import { REMOVE_PACKAGES } from '../migrator/shared.ts';
 import {
   BUNDLED_TOOL_POLICIES,
   OXFMT_POLICY,
@@ -11,21 +8,28 @@ import {
   decideTool,
   decideTools,
   filterScriptRules,
+  readRulesYaml,
   replacedPackages,
+  rewriteScriptMap,
   skippedScriptRules,
   skippedTsconfigTypes,
   workspaceToolDecision,
-} from '../migrator/tool-policy.ts';
+  type BundledToolPolicy,
+  type DependencyBag,
+} from '../migrator.ts';
+import { REMOVE_PACKAGES } from '../migrator/shared.ts';
 
 const RUNTIME_FIELDS = ['dependencies', 'optionalDependencies', 'peerDependencies'] as const;
 
 function ruleIds(yaml: string): Array<string> {
-  return [...yaml.matchAll(/^id:\s*(\S+)\s*$/gm)].map((match) => match[1]);
+  return Array.from(
+    yaml.matchAll(/^id:\s*['"]?([^'"\s#]+)['"]?\s*(?:#.*)?$/gm),
+    (match) => match[1],
+  );
 }
 
 function rewrite(scripts: Record<string, string>, yaml: string): Record<string, string> {
-  const updated = rewriteScripts(JSON.stringify(scripts), yaml);
-  return updated ? JSON.parse(updated) : scripts;
+  return rewriteScriptMap(scripts, (serialized) => rewriteScripts(serialized, yaml)) ?? scripts;
 }
 
 describe.each([OXFMT_POLICY, TSDOWN_POLICY])('decideTool($tool)', (policy) => {
@@ -48,6 +52,22 @@ describe.each([OXFMT_POLICY, TSDOWN_POLICY])('decideTool($tool)', (policy) => {
       peerDependencies: { [policy.tool]: '*' },
     };
     expect(decideTool(policy, pkg)).toBe('keep');
+  });
+});
+
+describe('decideTool shouldKeep without a removable package', () => {
+  const policy: BundledToolPolicy = {
+    tool: 'example',
+    packages: ['example'],
+    scriptRules: [],
+    tsconfigTypes: [],
+    shouldKeep: (pkg) => pkg.peerDependencies?.['example-plugin'] !== undefined,
+  };
+
+  it('keeps a package that only declares a related runtime package', () => {
+    const pkg: DependencyBag = { peerDependencies: { 'example-plugin': '*' } };
+    expect(decideTool(policy, pkg)).toBe('keep');
+    expect(replacedPackages(decideTools(pkg, [policy]))).toEqual([]);
   });
 });
 
@@ -119,6 +139,11 @@ describe('filterScriptRules', () => {
     expect(ruleIds(filtered)).toEqual(ruleIds(yaml).filter((id) => id !== 'replace-vite'));
     expect(ruleIds(filtered)).toContain('replace-vite-version');
     expect(ruleIds(filtered)).toContain('replace-vite-subcommand');
+  });
+
+  it('skips a rule whose id is quoted or followed by a comment', () => {
+    const yaml = ['---', 'id: "replace-oxfmt" # formatting', '---', 'id: replace-tsdown'].join('\n');
+    expect(ruleIds(filterScriptRules(yaml, new Set(['replace-oxfmt'])))).toEqual(['replace-tsdown']);
   });
 });
 

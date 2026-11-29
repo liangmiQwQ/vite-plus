@@ -53,10 +53,16 @@ export const BUNDLED_TOOL_POLICIES: ReadonlyArray<BundledToolPolicy> = [
 export type ToolDecisions = ReadonlyMap<BundledToolPolicy, ToolDecision>;
 
 export function decideTool(policy: BundledToolPolicy, pkg: DependencyBag): ToolDecision {
+  // `shouldKeep` can look at related packages that are not in `packages`, e.g.
+  // a published oxlint plugin that only declares `@oxlint/plugins`. Check it
+  // first; otherwise those manifests would be reported as absent.
+  if (policy.shouldKeep(pkg)) {
+    return 'keep';
+  }
   if (!policy.packages.some((name) => findDeclaredSpec(pkg, name) !== undefined)) {
     return 'absent';
   }
-  return policy.shouldKeep(pkg) ? 'keep' : 'replace';
+  return 'replace';
 }
 
 export function decideTools(
@@ -109,9 +115,10 @@ function keptValues(
   );
 }
 
-// Match the whole `id:` line. A substring check would let `replace-vite` also
-// drop `replace-vite-version` and `replace-vite-subcommand`.
-const RULE_ID_PATTERN = /^id:\s*(\S+)\s*$/m;
+// Match the `id:` key, allowing quotes and a trailing comment. A substring
+// check would let `replace-vite` also drop `replace-vite-version` and
+// `replace-vite-subcommand`.
+const RULE_ID_PATTERN = /^id:\s*['"]?([^'"\s#]+)['"]?\s*(?:#.*)?$/m;
 
 export function filterScriptRules(yaml: string, skipped: ReadonlySet<string>): string {
   if (skipped.size === 0) {

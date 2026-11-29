@@ -220,7 +220,13 @@ behavior change.
   `filterScriptRules(yaml, skippedScriptRules(decisions))`. This replaces
   `scriptRulesYamlForPackage`. `getScriptRulesYaml(true)` becomes
   `filterScriptRules(yaml, new Set(['replace-lint-staged']))`.
-- Route dependency removal through `replacedPackages(decisions)`.
+- Route dependency removal through `replacedPackages(decisions)`. Decisions need
+  more than the manifest. `bundledPackagesToRemove` already takes
+  `retainedBrowserPackages` from `collectRetainedImportDependencies().browser`.
+  Two packages with the same `@vitest/browser` devDependency keep or replace it
+  depending on a preserved import. Pass that scan (or an equivalent context)
+  into `decideTools`. Do not drop that exclusion when moving removal onto the
+  table.
 - Snapshots should not change, because the stack already defines the behavior.
 
 **Phase 2.** Compute `Map<packageDir, ToolDecisions>` once in
@@ -277,7 +283,8 @@ What it has:
   `shouldKeep`.
 - `OXFMT_POLICY` and `TSDOWN_POLICY`, using the agreed runtime-declaration rule.
 - `decideTool(policy, pkg)` → `'absent' | 'keep' | 'replace'`, and
-  `decideTools(pkg)` for the whole table.
+  `decideTools(pkg)` for the whole table. `shouldKeep` is checked first, so a
+  related runtime declaration that is not in `packages` can still yield `keep`.
 - Helpers that turn decisions into layer inputs: `replacedPackages`,
   `skippedScriptRules`, `skippedTsconfigTypes`, `filterScriptRules`.
 - `workspaceToolDecision` for shared sinks: `keep` wins over `replace`, which
@@ -312,20 +319,42 @@ Left out on purpose:
 
 ### Adding a third tool
 
-With the table in place, oxlint is one object and one list entry:
+With the table in place, oxlint is a new policy object. Do not put every
+related package behind one `shouldKeep`. `packageOwnsOxlintApi` is the keep
+rule for `oxlint` (and it also has to fire when the package only declares
+`@oxlint/plugins`, which is why `decideTool` consults `shouldKeep` before the
+presence check). `oxlint-tsgolint` is a leftover backend with the ordinary
+runtime-declaration rule. Sharing the API-ownership predicate across both names
+would mark a runtime `oxlint-tsgolint` dependency for deletion. Give the
+backend its own policy, or decide each name in `packages` on its own and let
+tool-level keep signals apply only to the names they belong to.
+`@oxlint/plugins` itself is not a removal candidate here;
+`dropDeadOxlintPluginsDependency` still handles it after the source scan.
 
 ```ts
 export const OXLINT_POLICY: BundledToolPolicy = {
   tool: 'oxlint',
-  // Older projects may still declare the previous lint backend.
-  packages: ['oxlint', 'oxlint-tsgolint'],
+  packages: ['oxlint'],
   scriptRules: ['replace-oxlint'],
   tsconfigTypes: [],
-  // A published plugin owns the JS-plugin API through either package.
+  // A published plugin may declare only `@oxlint/plugins`.
   shouldKeep: packageOwnsOxlintApi,
 };
 
-export const BUNDLED_TOOL_POLICIES = [OXFMT_POLICY, TSDOWN_POLICY, OXLINT_POLICY];
+export const OXLINT_TSGOLINT_POLICY: BundledToolPolicy = {
+  tool: 'oxlint-tsgolint',
+  packages: ['oxlint-tsgolint'],
+  scriptRules: [],
+  tsconfigTypes: [],
+  shouldKeep: (pkg) => hasRuntimeDeclaration(pkg, 'oxlint-tsgolint'),
+};
+
+export const BUNDLED_TOOL_POLICIES = [
+  OXFMT_POLICY,
+  TSDOWN_POLICY,
+  OXLINT_POLICY,
+  OXLINT_TSGOLINT_POLICY,
+];
 ```
 
 The drift tests then check `replace-oxlint` and both package names. The
