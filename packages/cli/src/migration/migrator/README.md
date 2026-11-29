@@ -44,6 +44,7 @@ Pick the file by what a function _does_, not by where it happens to be called.
 | `git-hooks.ts`           | Vite+ hook defaults, project-owned hook preservation, and conservative detection of existing hook tools.                                                                                                                |
 | `setup.ts`               | `packageManager` pin, `setup-vp` GitHub Actions version, and Volta to `.node-version` migration.                                                                                                                        |
 | `core-finalization.ts`   | Finalizing an existing-Vite+ core migration (rules YAML, core package scripts).                                                                                                                                         |
+| `tool-policy.ts`         | Exploration spike: per-tool keep-or-replace policies for bundled replacements and the helpers that turn decisions into script-rule and package lists. Not consulted by migration yet.                                   |
 | `shared.ts`              | Cross-cutting constants, types, and tiny utilities used by **two or more** modules. The only module that other modules import from directly (see rules).                                                                |
 
 ## Rules for adding / changing code

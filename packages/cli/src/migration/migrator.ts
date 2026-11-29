@@ -1,4 +1,5 @@
 export * from './migrator/shared.ts';
+export * from './migrator/tool-policy.ts';
 export * from './migrator/eslint.ts';
 export * from './migrator/prettier.ts';
 export * from './migrator/tsup.ts';
