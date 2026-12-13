@@ -134,7 +134,10 @@ fn validate_name(root: &AbsolutePath, name: &str) -> io::Result<()> {
     // `Path::components` applies the native rules: Windows reads `\` as a
     // separator and `C:` as a prefix, while both are ordinary characters in a
     // Unix file name, so a directory entry read from disk is always accepted.
-    if is_single_normal && !name.contains('\0') {
+    // Win32 path normalization drops a trailing `.` or space, so on Windows
+    // `pkg.` and `pkg ` would remove `pkg`.
+    let windows_alias = cfg!(windows) && name.ends_with(['.', ' ']);
+    if is_single_normal && !windows_alias && !name.contains('\0') {
         return Ok(());
     }
     Err(io::Error::new(
@@ -240,8 +243,11 @@ mod tests {
         let dir = root();
         let root = abs(&dir);
         // `\` and `:` only separate or prefix paths on Windows.
-        let windows_only: &[&str] =
-            if cfg!(windows) { &["a\\b", "C:x", "C:\\x", "\\\\server\\share"] } else { &[] };
+        let windows_only: &[&str] = if cfg!(windows) {
+            &["a\\b", "C:x", "C:\\x", "\\\\server\\share", "pkg.", "pkg "]
+        } else {
+            &[]
+        };
         for &name in ["", ".", "..", "../x", "a/b", "/tmp/x", "a\0b"].iter().chain(windows_only) {
             let error = ManagedDir::new(&root, [name]).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "accepted {name:?}");
