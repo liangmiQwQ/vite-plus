@@ -332,32 +332,56 @@ pub struct EnvironmentPackageManagerResolution {
     pub package_manager_type: PackageManagerType,
     pub version: Str,
     pub hash: Option<Str>,
+    /// The label shown to users. An override replaces it with the variable or file that set it.
     pub source: Str,
+    /// The source that selected the package manager, which decides how its version is chosen.
+    pub origin: PackageManagerSource,
     pub source_path: Option<AbsolutePathBuf>,
     pub project_root: Option<AbsolutePathBuf>,
 }
 
-/// Where the package manager selection came from (see rfcs/dev-engines.md).
+/// Where the package manager selection came from, in the precedence order of
+/// "Package-Manager Selection" in docs/guide/env.md (see also rfcs/dev-engines.md).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PackageManagerSource {
+    /// A command option, `VP_PACKAGE_MANAGER`, a `VP_<MANAGER>_VERSION` variable, or a session file
+    Override,
     /// Top-level `packageManager` field in package.json
     PackageManagerField,
     /// `devEngines.packageManager` field in package.json
     DevEnginesPackageManager,
     /// Lockfiles or package-manager config files
     LockfileOrConfig,
-    /// Caller-provided default
+    /// The configured `vp env default` version, or the family a caller falls back to
     Default,
+    /// The latest release, when nothing else selects a version
+    Fallback,
 }
 
 impl PackageManagerSource {
     #[must_use]
     pub const fn description(self) -> &'static str {
         match self {
+            Self::Override => "session",
             Self::PackageManagerField => "packageManager",
             Self::DevEnginesPackageManager => "devEngines.packageManager",
             Self::LockfileOrConfig => "lockfile or config",
             Self::Default => "default",
+            Self::Fallback => "registry fallback",
+        }
+    }
+
+    /// Whether the source declares a version. A lockfile or config file selects only the
+    /// family, so the family's default or fallback supplies the version.
+    #[must_use]
+    pub const fn declares_version(self) -> bool {
+        match self {
+            Self::Override
+            | Self::PackageManagerField
+            | Self::DevEnginesPackageManager
+            | Self::Default
+            | Self::Fallback => true,
+            Self::LockfileOrConfig => false,
         }
     }
 }
@@ -882,7 +906,8 @@ pub fn resolve_environment_package_manager_spec(
             package_manager_type,
             version: version.into(),
             hash: hash.map(Str::from),
-            source: "session".into(),
+            source: PackageManagerSource::Override.description().into(),
+            origin: PackageManagerSource::Override,
             source_path: None,
             project_root: None,
         }));
@@ -902,6 +927,7 @@ pub fn resolve_environment_package_manager_spec(
             version: project.version,
             hash: project.hash,
             source: project.source,
+            origin: PackageManagerSource::PackageManagerField,
             source_path: Some(project.source_path),
             project_root: Some(project.project_root),
         }));
@@ -915,7 +941,8 @@ pub fn resolve_environment_package_manager_spec(
             package_manager_type,
             version: version_req,
             hash: None,
-            source: "devEngines.packageManager".into(),
+            source: PackageManagerSource::DevEnginesPackageManager.description().into(),
+            origin: PackageManagerSource::DevEnginesPackageManager,
             source_path: Some(workspace_root.path.join("package.json").to_absolute_path_buf()),
             project_root: Some(workspace_root.path.to_absolute_path_buf()),
         }));
@@ -928,6 +955,7 @@ pub fn resolve_environment_package_manager_spec(
                 version: version_req,
                 hash,
                 source: source.description().into(),
+                origin: source,
                 source_path: None,
                 project_root: Some(workspace_root.path.to_absolute_path_buf()),
             }))
@@ -944,50 +972,68 @@ fn environment_package_manager_default(
         package_manager_type,
         version: version.into(),
         hash: hash.map(Str::from),
-        source: "default".into(),
+        source: PackageManagerSource::Default.description().into(),
+        origin: PackageManagerSource::Default,
         source_path: None,
         project_root: None,
     }
 }
 
+/// Choose where the version of a package manager comes from. Every manager goes through
+/// these steps, in the order of "Package-Manager Selection" in docs/guide/env.md.
+///
+/// `selection` is the highest selection from [`resolve_environment_package_manager_spec`]
+/// (steps 1-5), and `default_spec` is the configured default (step 6). `expected` is the
+/// manager of a named shim; without it, the selection decides the manager.
+/// `None` leaves the last step to the caller: npm then uses the version bundled with
+/// Node.js, and the other shims use their latest release.
+#[must_use]
+fn select_environment_package_manager(
+    selection: Option<EnvironmentPackageManagerResolution>,
+    default_spec: Option<(PackageManagerType, &str, Option<&str>)>,
+    expected: Option<PackageManagerType>,
+) -> Option<EnvironmentPackageManagerResolution> {
+    let kind =
+        expected.or_else(|| selection.as_ref().map(|selection| selection.package_manager_type));
+    // A selection applies only to its own manager.
+    let selection = selection.filter(|selection| Some(selection.package_manager_type) == kind);
+    let default = default_spec
+        .filter(|(package_manager, _, _)| kind.is_none_or(|kind| *package_manager == kind))
+        .map(|default_spec| EnvironmentPackageManagerResolution {
+            // A default that supplies the version of a lockfile selection belongs to its project.
+            project_root: selection.as_ref().and_then(|selection| selection.project_root.clone()),
+            ..environment_package_manager_default(default_spec)
+        });
+    let (declared, family_only) = match selection {
+        Some(selection) if selection.origin.declares_version() => (Some(selection), None),
+        selection => (None, selection),
+    };
+    [
+        // 1-4. An override or a package.json field declares the version.
+        declared,
+        // 5. A lockfile or config file selects only the manager, so 6. its default comes next.
+        default,
+        // 7. Without a default, the version placeholder of a lockfile selection resolves to
+        // the latest release, except for npm, which keeps the version bundled with Node.js.
+        family_only.filter(|selection| selection.package_manager_type != PackageManagerType::Npm),
+    ]
+    .into_iter()
+    .flatten()
+    .next()
+}
+
 /// Resolve an environment package-manager requirement to an exact version for managed-runtime
-/// operations such as `vp env install` and package-manager shims. When `expected` is set, a
-/// different selected family falls back to the matching configured default before registry lookup.
+/// operations such as `vp env install` and package-manager shims. The version comes from
+/// `select_environment_package_manager` and is then resolved against the registry.
 pub async fn resolve_environment_package_manager(
     cwd: &AbsolutePath,
     resolution: Option<EnvironmentPackageManagerResolution>,
     default_spec: Option<(PackageManagerType, &str, Option<&str>)>,
     expected: Option<PackageManagerType>,
 ) -> Result<Option<EnvironmentPackageManagerResolution>, Error> {
-    let kind =
-        expected.or_else(|| resolution.as_ref().map(|resolution| resolution.package_manager_type));
-    // A default that replaces a lockfile selection still belongs to the project that selected it.
-    let project_root = resolution
-        .as_ref()
-        .filter(|resolution| Some(resolution.package_manager_type) == kind)
-        .and_then(|resolution| resolution.project_root.clone());
-    // A matching project version wins. A lockfile only selects the family, so a matching
-    // default supplies the version, and npm otherwise uses Node's bundled version.
-    let resolution = resolution.filter(|resolution| {
-        let from_lockfile =
-            resolution.source == PackageManagerSource::LockfileOrConfig.description();
-        let has_matching_default = default_spec.is_some_and(|(package_manager, _, _)| {
-            package_manager == resolution.package_manager_type
-        });
-        Some(resolution.package_manager_type) == kind
-            && !(from_lockfile
-                && (has_matching_default
-                    || resolution.package_manager_type == PackageManagerType::Npm))
-    });
-    let resolution = resolution.or_else(|| {
-        default_spec
-            .filter(|(package_manager, _, _)| kind.is_none_or(|kind| *package_manager == kind))
-            .map(|default_spec| EnvironmentPackageManagerResolution {
-                project_root,
-                ..environment_package_manager_default(default_spec)
-            })
-    });
-    let Some(mut resolution) = resolution else {
+    let Some(mut resolution) =
+        select_environment_package_manager(resolution, default_spec, expected)
+    else {
         return Ok(None);
     };
     let npm_config = NpmConfig::load_for_cwd(cwd);
@@ -3077,6 +3123,222 @@ mod tests {
         }
     }
 
+    /// The order of "Package-Manager Selection" in docs/guide/env.md, for every manager.
+    #[test]
+    fn environment_selection_follows_documented_precedence() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Step {
+            Override,
+            PackageManagerField,
+            DevEngines,
+            Lockfile,
+            Default,
+        }
+        /// Whose declaration a step is: the manager under test, or another one.
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Owner {
+            This,
+            Other,
+        }
+        enum Want {
+            /// The version that this step declares
+            Step(Step),
+            /// Step 7 for a lockfile selection: the placeholder that resolves to the latest
+            /// release, or nothing for npm, which keeps the version bundled with Node.js
+            Latest,
+            /// Step 7 left to the caller
+            CallerFallback,
+        }
+        use Owner::{Other, This};
+        use Step::{DevEngines, Lockfile, Override, PackageManagerField};
+
+        const fn version(step: Step) -> &'static str {
+            match step {
+                Step::Override => "1.0.1",
+                Step::PackageManagerField => "1.0.3",
+                Step::DevEngines => "1.0.4",
+                Step::Lockfile => "default",
+                Step::Default => "1.0.6",
+            }
+        }
+        const fn origin(step: Step) -> PackageManagerSource {
+            match step {
+                Step::Override => PackageManagerSource::Override,
+                Step::PackageManagerField => PackageManagerSource::PackageManagerField,
+                Step::DevEngines => PackageManagerSource::DevEnginesPackageManager,
+                Step::Lockfile => PackageManagerSource::LockfileOrConfig,
+                Step::Default => PackageManagerSource::Default,
+            }
+        }
+
+        // (case, declarations, run through the manager's named shim, expected version)
+        let cases: &[(&str, &[(Step, Owner)], bool, Want)] = &[
+            // vp commands: the highest selection decides the manager
+            (
+                "override over every project source",
+                &[
+                    (Override, This),
+                    (PackageManagerField, This),
+                    (DevEngines, This),
+                    (Lockfile, This),
+                    (Step::Default, This),
+                ],
+                false,
+                Want::Step(Override),
+            ),
+            (
+                "packageManager over devEngines, lockfile, and default",
+                &[
+                    (PackageManagerField, This),
+                    (DevEngines, This),
+                    (Lockfile, This),
+                    (Step::Default, This),
+                ],
+                false,
+                Want::Step(PackageManagerField),
+            ),
+            (
+                "devEngines over lockfile and default",
+                &[(DevEngines, This), (Lockfile, This), (Step::Default, This)],
+                false,
+                Want::Step(DevEngines),
+            ),
+            (
+                "lockfile selects the manager, its default the version",
+                &[(Lockfile, This), (Step::Default, This)],
+                false,
+                Want::Step(Step::Default),
+            ),
+            ("lockfile without a default", &[(Lockfile, This)], false, Want::Latest),
+            (
+                "lockfile ignores the default of another manager",
+                &[(Lockfile, This), (Step::Default, Other)],
+                false,
+                Want::Latest,
+            ),
+            (
+                "default without a project selection",
+                &[(Step::Default, This)],
+                false,
+                Want::Step(Step::Default),
+            ),
+            ("nothing selected", &[], false, Want::CallerFallback),
+            // named shims: a selection applies only to its own manager
+            (
+                "shim override over the project",
+                &[(Override, This), (PackageManagerField, This), (Step::Default, This)],
+                true,
+                Want::Step(Override),
+            ),
+            (
+                "shim packageManager over default",
+                &[(PackageManagerField, This), (Step::Default, This)],
+                true,
+                Want::Step(PackageManagerField),
+            ),
+            (
+                "shim devEngines over default",
+                &[(DevEngines, This), (Step::Default, This)],
+                true,
+                Want::Step(DevEngines),
+            ),
+            (
+                "shim lockfile gives way to the default",
+                &[(Lockfile, This), (Step::Default, This)],
+                true,
+                Want::Step(Step::Default),
+            ),
+            ("shim lockfile without a default", &[(Lockfile, This)], true, Want::Latest),
+            (
+                "shim ignores packageManager of another manager",
+                &[(PackageManagerField, Other), (Step::Default, This)],
+                true,
+                Want::Step(Step::Default),
+            ),
+            (
+                "shim ignores devEngines of another manager",
+                &[(DevEngines, Other), (Step::Default, This)],
+                true,
+                Want::Step(Step::Default),
+            ),
+            (
+                "shim ignores lockfile of another manager",
+                &[(Lockfile, Other), (Step::Default, This)],
+                true,
+                Want::Step(Step::Default),
+            ),
+            (
+                "shim without its own selection or default",
+                &[(PackageManagerField, Other)],
+                true,
+                Want::CallerFallback,
+            ),
+            ("shim with nothing selected", &[], true, Want::CallerFallback),
+        ];
+
+        for this in PackageManagerType::ALL {
+            let other = if this == PackageManagerType::Pnpm {
+                PackageManagerType::Yarn
+            } else {
+                PackageManagerType::Pnpm
+            };
+            for (case, declared, shim, want) in cases {
+                let owner = |step: Step| {
+                    declared
+                        .iter()
+                        .find(|(declared, _)| *declared == step)
+                        .map(|(_, owner)| if *owner == This { this } else { other })
+                };
+                let temp_dir = create_temp_dir();
+                let cwd = AbsolutePathBuf::new(temp_dir.path().to_path_buf()).unwrap();
+                let mut package_json = serde_json::json!({ "name": "example" });
+                if let Some(manager) = owner(PackageManagerField) {
+                    package_json["packageManager"] =
+                        format!("{manager}@{}", version(PackageManagerField)).into();
+                }
+                if let Some(manager) = owner(DevEngines) {
+                    package_json["devEngines"] = serde_json::json!({
+                        "packageManager": { "name": manager.to_string(), "version": version(DevEngines) }
+                    });
+                }
+                create_package_json(&cwd, &package_json.to_string());
+                if let Some(manager) = owner(Lockfile) {
+                    let lockfile = match manager {
+                        PackageManagerType::Npm => "package-lock.json",
+                        PackageManagerType::Pnpm => "pnpm-lock.yaml",
+                        PackageManagerType::Yarn => "yarn.lock",
+                        PackageManagerType::Bun => "bun.lock",
+                    };
+                    fs::write(cwd.join(lockfile), "").unwrap();
+                }
+
+                let selection = resolve_environment_package_manager_spec(
+                    &cwd,
+                    owner(Override).map(|manager| (manager, version(Override), None)),
+                )
+                .unwrap();
+                let default_spec =
+                    owner(Step::Default).map(|manager| (manager, version(Step::Default), None));
+                let selected = select_environment_package_manager(
+                    selection,
+                    default_spec,
+                    shim.then_some(this),
+                )
+                .map(|selected| {
+                    (selected.package_manager_type, selected.version.to_string(), selected.origin)
+                });
+
+                let want = match want {
+                    Want::Step(step) => Some(*step),
+                    Want::Latest if this != PackageManagerType::Npm => Some(Lockfile),
+                    Want::Latest | Want::CallerFallback => None,
+                };
+                let want = want.map(|step| (this, version(step).to_string(), origin(step)));
+                assert_eq!(selected, want, "{this}: {case}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn environment_resolution_uses_target_workspace_registry_and_auth() {
         use httpmock::prelude::*;
@@ -3107,6 +3369,7 @@ mod tests {
                     version: "latest".into(),
                     hash: None,
                     source: "session".into(),
+                    origin: PackageManagerSource::Override,
                     source_path: None,
                     project_root: None,
                 }),

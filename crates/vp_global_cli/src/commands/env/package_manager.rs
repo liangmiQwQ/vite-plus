@@ -1,7 +1,7 @@
 use vp_pm_cli::{
-    EnvironmentPackageManagerResolution, PackageManagerSpec, PackageManagerType,
-    resolve_environment_package_manager, resolve_environment_package_manager_spec,
-    resolve_package_manager_version_for_cwd,
+    EnvironmentPackageManagerResolution, PackageManagerSource, PackageManagerSpec,
+    PackageManagerType, resolve_environment_package_manager,
+    resolve_environment_package_manager_spec, resolve_package_manager_version_for_cwd,
 };
 use vt_path::AbsolutePath;
 
@@ -164,7 +164,8 @@ async fn registry_fallback_for(
         package_manager_type: package_manager,
         version: resolve_package_manager_version_for_cwd(cwd, package_manager, "latest").await?,
         hash: None,
-        source: "registry fallback".into(),
+        source: PackageManagerSource::Fallback.description().into(),
+        origin: PackageManagerSource::Fallback,
         source_path: None,
         project_root: None,
     })
