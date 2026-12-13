@@ -42,8 +42,8 @@ impl ManagedDir {
     /// # Errors
     ///
     /// Return an [`io::ErrorKind::InvalidInput`] error if `names` is empty or a
-    /// name is not a single normal path component. Empty names, `.`, `..`,
-    /// separators, drive or UNC prefixes, and `:` are rejected.
+    /// name is not a single normal path component on this platform. Empty
+    /// names, `.`, `..`, separators, and drive or UNC prefixes are rejected.
     pub fn new<'a>(
         root: &AbsolutePath,
         names: impl IntoIterator<Item = &'a str>,
@@ -131,9 +131,10 @@ fn validate_name(root: &AbsolutePath, name: &str) -> io::Result<()> {
     let mut components = std::path::Path::new(name).components();
     let is_single_normal = matches!(components.next(), Some(Component::Normal(c)) if c == name)
         && components.next().is_none();
-    // `Path::components` accepts `\` and `:` on Unix, which Windows reads as a
-    // separator and a drive or stream prefix. Reject them on every platform.
-    if is_single_normal && !name.contains(['/', '\\', ':', '\0']) {
+    // `Path::components` applies the native rules: Windows reads `\` as a
+    // separator and `C:` as a prefix, while both are ordinary characters in a
+    // Unix file name, so a directory entry read from disk is always accepted.
+    if is_single_normal && !name.contains('\0') {
         return Ok(());
     }
     Err(io::Error::new(
@@ -211,7 +212,8 @@ mod tests {
             }
             let source = std::fs::read_to_string(&file).unwrap();
             for (index, line) in source.lines().enumerate() {
-                if line.contains("remove_dir_all(") {
+                // Match the bare name so an aliased import is caught too.
+                if line.contains("remove_dir_all") {
                     violations.push(format!("{}:{}", relative.display(), index + 1));
                 }
             }
@@ -237,19 +239,10 @@ mod tests {
     fn rejects_names_that_leave_or_equal_the_root() {
         let dir = root();
         let root = abs(&dir);
-        for name in [
-            "",
-            ".",
-            "..",
-            "../x",
-            "a/b",
-            "a\\b",
-            "/tmp/x",
-            "C:x",
-            "C:\\x",
-            "\\\\server\\share",
-            "a\0b",
-        ] {
+        // `\` and `:` only separate or prefix paths on Windows.
+        let windows_only: &[&str] =
+            if cfg!(windows) { &["a\\b", "C:x", "C:\\x", "\\\\server\\share"] } else { &[] };
+        for &name in ["", ".", "..", "../x", "a/b", "/tmp/x", "a\0b"].iter().chain(windows_only) {
             let error = ManagedDir::new(&root, [name]).unwrap_err();
             assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "accepted {name:?}");
         }
@@ -257,6 +250,9 @@ mod tests {
         let packages = ManagedDir::new(&root, ["packages"]).unwrap();
         assert!(packages.child("..").is_err());
         assert!(packages.child("@scope/pkg").is_err());
+        if cfg!(unix) {
+            assert!(packages.child("a:b\\c").is_ok(), "Unix file names may hold `:` and `\\`");
+        }
     }
 
     #[test]

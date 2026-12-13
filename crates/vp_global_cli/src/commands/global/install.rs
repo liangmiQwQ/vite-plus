@@ -1986,6 +1986,11 @@ printf '#!/bin/sh\n' > "$package/cli"
                 get_node_modules_dir(&legacy_dir, package_name).join("package.json");
             tokio::fs::create_dir_all(legacy_package_json.parent().unwrap()).await.unwrap();
             tokio::fs::write(&legacy_package_json, "{}").await.unwrap();
+            // `:` and `\` are ordinary file name characters on Unix.
+            #[cfg(unix)]
+            let unusual_dir = legacy_dir.join("a:b\\c");
+            #[cfg(unix)]
+            tokio::fs::create_dir_all(unusual_dir.join("nested")).await.unwrap();
 
             // Model uninstall starting after npm populated the replacement but before metadata changed.
             let replacement_dir = PackageMetadata::installation_dir_for(
@@ -2002,6 +2007,8 @@ printf '#!/bin/sh\n' > "$package/cli"
             uninstall(package_name, false).await.unwrap();
 
             assert!(!legacy_package_json.as_path().exists());
+            #[cfg(unix)]
+            assert!(!unusual_dir.as_path().exists());
             assert!(replacement_package_json.as_path().exists());
             assert!(install_dir_lock_path(&replacement_dir).unwrap().as_path().exists());
             drop(replacement_lock);
