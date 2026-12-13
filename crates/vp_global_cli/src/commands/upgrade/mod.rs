@@ -8,7 +8,7 @@ use std::process::ExitStatus;
 use console::style;
 use vp_pm_cli::HttpClient;
 use vp_setup::{install, integrity, platform, registry};
-use vp_shared::output;
+use vp_shared::{ManagedDir, output};
 use vt_path::{AbsolutePath, AbsolutePathBuf};
 
 use crate::error::Error;
@@ -246,7 +246,7 @@ async fn install_version(
     let active_install_dir = install::read_current_version(install_dir).await;
     let install_dir_name =
         install::target_install_dir_name(version, active_install_dir.as_deref(), force);
-    let version_dir = install_dir.join(&install_dir_name);
+    let version_dir = ManagedDir::new(install_dir, [install_dir_name.as_str()])?;
     let created = install::create_version_dir(&version_dir).await?;
 
     // Step 9: Extract platform binary and install via npm
@@ -274,7 +274,7 @@ async fn install_version(
 #[allow(clippy::print_stderr)]
 async fn install_platform_and_main(
     platform_data: &[u8],
-    version_dir: &AbsolutePathBuf,
+    version_dir: &AbsolutePath,
     install_dir: &AbsolutePathBuf,
     install_dir_name: &str,
     resolved: &registry::ResolvedVersion,

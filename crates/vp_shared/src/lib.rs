@@ -18,6 +18,7 @@ mod interactivity;
 mod json_edit;
 #[cfg(feature = "local-vite-plus")]
 mod local_vite_plus;
+mod managed_dir;
 pub mod output;
 mod package_json;
 mod path_env;
@@ -53,6 +54,7 @@ pub use json_edit::{JsonStyle, edit_json_object, insert_after};
 pub use local_vite_plus::{
     resolve_local_vite_plus, resolve_local_vite_plus_package_dir, vite_plus_cli_entry,
 };
+pub use managed_dir::ManagedDir;
 pub use package_json::{
     DevEngineDependency, DevEngineField, DevEngines, Engines, OnFail, PackageJson, dev_engine_entry,
 };

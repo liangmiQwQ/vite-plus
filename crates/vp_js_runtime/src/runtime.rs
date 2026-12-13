@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use backon::{ExponentialBuilder, Retryable};
 use js_semver::{Range, Version};
-use vp_shared::OnFail;
+use vp_shared::{ManagedDir, OnFail};
 use vt_path::{AbsolutePath, AbsolutePathBuf};
 use vt_str::Str;
 
@@ -333,6 +333,9 @@ pub async fn download_runtime_with_provider<P: JsRuntimeProvider>(
     let runtime_dir = crate::cache::runtime_root().join(provider.name());
     let runtime = JsRuntime::managed_with_provider(provider, runtime_type, version);
     let install_dir = &runtime.install_dir;
+    // The same directory as `install_dir`, checked so a version string cannot
+    // name a path outside the runtime directory before anything is removed.
+    let install_target = ManagedDir::new(&runtime_dir, [version])?;
     let binary_path = runtime.get_binary_path();
 
     if tokio::fs::try_exists(&binary_path).await.unwrap_or(false) {
@@ -354,7 +357,7 @@ pub async fn download_runtime_with_provider<P: JsRuntimeProvider>(
     let download_info = provider.get_download_info(version, platform);
 
     // Staying beside the install dir keeps the final rename on one filesystem.
-    let staging_path = crate::cache::staging_dir(&runtime_dir, version);
+    let staging_path = crate::cache::staging_dir(&runtime_dir, version)?;
     let archive_path = staging_path.join(&download_info.archive_filename);
 
     // Resolve the expected hash once. The SHASUMS fetch/verify/parse is
@@ -375,7 +378,7 @@ pub async fn download_runtime_with_provider<P: JsRuntimeProvider>(
         HashVerification::None => None,
     };
 
-    let extracted_path = staging_path.join(&download_info.extracted_dir_name);
+    let extracted_path = staging_path.child(&download_info.extracted_dir_name)?;
     tokio::fs::create_dir_all(&staging_path).await?;
 
     // Retry the download → verify → extract pipeline on transient corruption.
@@ -402,9 +405,7 @@ pub async fn download_runtime_with_provider<P: JsRuntimeProvider>(
             }
         }
 
-        if tokio::fs::try_exists(&extracted_path).await.unwrap_or(false) {
-            tokio::fs::remove_dir_all(&extracted_path).await?;
-        }
+        extracted_path.remove().await?;
         extract_archive(&archive_path, &staging_path, download_info.archive_format).await?;
 
         Ok::<(), Error>(())
@@ -427,7 +428,7 @@ pub async fn download_runtime_with_provider<P: JsRuntimeProvider>(
     }
 
     // Move extracted directory to cache location
-    let published = move_to_cache(&extracted_path, install_dir, &binary_path).await;
+    let published = move_to_cache(&extracted_path, &install_target, &binary_path).await;
     remove_dir_best_effort(&staging_path).await;
     published?;
 

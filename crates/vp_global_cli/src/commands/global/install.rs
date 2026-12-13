@@ -13,7 +13,7 @@ use indexmap::IndexMap;
 use tokio::process::Command;
 use uuid::Uuid;
 use vp_js_runtime::NodeProvider;
-use vp_shared::{PrependOptions, ToolPathEnv, output, progress::Progress};
+use vp_shared::{ManagedDir, PrependOptions, ToolPathEnv, output, progress::Progress};
 use vt_path::{AbsolutePath, AbsolutePathBuf, current_dir};
 
 use crate::{
@@ -41,7 +41,7 @@ struct InstalledPackage {
     bin_names: Vec<String>,
     js_bins: HashSet<String>,
     install_id: String,
-    install_dir: AbsolutePathBuf,
+    install_dir: ManagedDir,
 }
 
 type InstallError = (Option<String>, Box<Error>);
@@ -799,19 +799,12 @@ async fn restore_previous_install_state(
     rollback.restore().await;
 }
 
-async fn cleanup_failed_install(install_dir: &AbsolutePathBuf) -> Result<(), Error> {
-    remove_dir_all_if_exists(install_dir).await
+async fn cleanup_failed_install(install_dir: &ManagedDir) -> Result<(), Error> {
+    install_dir.remove().await?;
+    Ok(())
 }
 
-async fn remove_dir_all_if_exists(path: &AbsolutePathBuf) -> Result<(), Error> {
-    match tokio::fs::remove_dir_all(path).await {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn install_dir_lock_path(install_dir: &AbsolutePathBuf) -> Result<AbsolutePathBuf, Error> {
+fn install_dir_lock_path(install_dir: &AbsolutePath) -> Result<AbsolutePathBuf, Error> {
     let parent = install_dir.as_path().parent().ok_or_else(|| {
         Error::ConfigError(
             format!(
@@ -843,7 +836,7 @@ fn install_dir_lock_path(install_dir: &AbsolutePathBuf) -> Result<AbsolutePathBu
 }
 
 fn open_install_dir_lock_file(
-    install_dir: &AbsolutePathBuf,
+    install_dir: &AbsolutePath,
 ) -> Result<(AbsolutePathBuf, File), Error> {
     let lock_path = install_dir_lock_path(install_dir)?;
     if let Some(parent) = lock_path.as_path().parent() {
@@ -860,14 +853,14 @@ fn open_install_dir_lock_file(
     Ok((lock_path, lock_file))
 }
 
-fn lock_install_dir(install_dir: &AbsolutePathBuf) -> Result<File, Error> {
+fn lock_install_dir(install_dir: &AbsolutePath) -> Result<File, Error> {
     let (_, lock_file) = open_install_dir_lock_file(install_dir)?;
     lock_file.lock()?;
     Ok(lock_file)
 }
 
 fn try_lock_install_dir(
-    install_dir: &AbsolutePathBuf,
+    install_dir: &AbsolutePath,
 ) -> Result<Option<(AbsolutePathBuf, File)>, Error> {
     let (lock_path, lock_file) = open_install_dir_lock_file(install_dir)?;
     match lock_file.try_lock() {
@@ -896,7 +889,7 @@ async fn cleanup_stale_installations(package_name: &str, current_install_id: &st
             }
         };
 
-        if let Err(error) = remove_dir_all_if_exists(&install_dir).await {
+        if let Err(error) = install_dir.remove().await {
             tracing::warn!(
                 "Failed to remove stale global package installation at {}: {}",
                 install_dir.as_path().display(),
@@ -947,7 +940,7 @@ async fn cleanup_stale_installations(package_name: &str, current_install_id: &st
     }
 }
 
-async fn remove_legacy_installation_contents(package_dir: &AbsolutePathBuf) -> Result<(), Error> {
+async fn remove_legacy_installation_contents(package_dir: &ManagedDir) -> Result<(), Error> {
     // Preserve nested installs while removing npm contents from the legacy prefix.
     let mut entries = tokio::fs::read_dir(package_dir).await?;
     while let Some(entry) = entries.next_entry().await? {
@@ -960,7 +953,7 @@ async fn remove_legacy_installation_contents(package_dir: &AbsolutePathBuf) -> R
         }
 
         if entry.file_type().await?.is_dir() {
-            tokio::fs::remove_dir_all(entry.path()).await?;
+            package_dir.child(file_name)?.remove().await?;
         } else {
             tokio::fs::remove_file(entry.path()).await?;
         }
@@ -983,7 +976,7 @@ async fn remove_legacy_installation_contents(package_dir: &AbsolutePathBuf) -> R
 async fn stale_installation_dirs(
     package_name: &str,
     current_install_id: &str,
-) -> Result<Vec<AbsolutePathBuf>, Error> {
+) -> Result<Vec<ManagedDir>, Error> {
     let package_dir = PackageMetadata::installation_dir_for(package_name, "")?;
     let mut stale_dirs = Vec::new();
     // Current installs are UUID children of the package directory.
@@ -999,10 +992,8 @@ async fn stale_installation_dirs(
             else {
                 continue;
             };
-            if install_id != current_install_id
-                && let Some(path) = AbsolutePathBuf::new(entry.path())
-            {
-                stale_dirs.push(path);
+            if install_id != current_install_id {
+                stale_dirs.push(PackageMetadata::installation_dir_for(package_name, install_id)?);
             }
         }
     }
@@ -1034,9 +1025,7 @@ async fn stale_installation_dirs(
         if install_id == current_install_id {
             continue;
         }
-        if let Some(path) = AbsolutePathBuf::new(entry.path()) {
-            stale_dirs.push(path);
-        }
+        stale_dirs.push(PackageMetadata::installation_dir_for(package_name, install_id)?);
     }
 
     Ok(stale_dirs)
@@ -1145,7 +1134,7 @@ async fn uninstall_locked(package_name: &str, dry_run: bool) -> Result<(), Error
         if metadata.as_ref().is_none_or(|metadata| metadata.install_id.is_empty()) {
             remove_legacy_installation_contents(&package_dir).await?;
         } else {
-            tokio::fs::remove_dir_all(&package_dir).await?;
+            package_dir.remove().await?;
         }
     }
 
@@ -2260,7 +2249,7 @@ printf '#!/bin/sh\n' > "$package/cli"
         let mut rollback = BinRollback::default();
         rollback.capture(path.clone()).await.unwrap();
         let backup = rollback.files[0].1.clone().unwrap();
-        let backup_dir = rollback.directory.as_ref().unwrap().path().to_path_buf();
+        let backup_dir = ManagedDir::temp_dir(rollback.directory.as_ref().unwrap());
         std::fs::remove_file(&path).unwrap();
         std::fs::remove_dir(&parent).unwrap();
         std::fs::write(&parent, b"blocks restoration").unwrap();
@@ -2269,7 +2258,7 @@ printf '#!/bin/sh\n' > "$package/cli"
 
         assert_eq!(std::fs::read(&backup).unwrap(), b"original contents");
         assert_eq!(std::fs::read(&parent).unwrap(), b"blocks restoration");
-        std::fs::remove_dir_all(backup_dir).unwrap();
+        backup_dir.remove_blocking().unwrap();
     }
 
     #[cfg(unix)]

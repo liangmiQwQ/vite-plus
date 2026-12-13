@@ -114,6 +114,8 @@ pub(crate) fn user_package_dir() -> Result<Option<AbsolutePathBuf>, crate::error
 
 #[cfg(test)]
 mod tests {
+    use vp_shared::ManagedDir;
+
     use super::*;
 
     fn owns_binary(binary: &Path) -> bool {
@@ -178,7 +180,8 @@ mod tests {
         let stable = old.public_binary().unwrap();
         std::fs::remove_file(&public).unwrap();
         std::os::unix::fs::symlink("../Cellar/vp/new/libexec/vp", &public).unwrap();
-        std::fs::remove_dir_all(root.path().join("Cellar/vp/old")).unwrap();
+        let root_dir = vt_path::AbsolutePath::new(root.path()).unwrap();
+        ManagedDir::new(root_dir, ["Cellar", "vp", "old"]).unwrap().remove_blocking().unwrap();
         assert_eq!(std::fs::read_to_string(&stable).unwrap(), "new");
         assert_eq!(installation(&public).unwrap().public_binary().unwrap(), stable);
     }

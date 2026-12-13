@@ -13,7 +13,7 @@ use tokio::{
     fs,
     io::{AsyncSeekExt, AsyncWriteExt},
 };
-use vp_shared::progress::Progress;
+use vp_shared::{ManagedDir, progress::Progress};
 use vt_path::{AbsolutePath, AbsolutePathBuf};
 use vt_str::Str;
 
@@ -491,7 +491,7 @@ pub async fn lock_installation(target: &AbsolutePath, version: &str) -> Result<F
 /// Atomically publish an extracted runtime while holding its installation lock.
 pub async fn move_to_cache(
     source: &AbsolutePath,
-    target: &AbsolutePathBuf,
+    target: &ManagedDir,
     binary_path: &AbsolutePath,
 ) -> Result<(), Error> {
     // Under the lock, decide by the binary (not just the directory) and clean up
@@ -502,9 +502,8 @@ pub async fn move_to_cache(
         tracing::debug!("Complete install already present at {target:?}, skipping move");
         return Ok(());
     }
-    if fs::try_exists(target.as_path()).await.unwrap_or(false) {
-        tracing::debug!("Removing incomplete install at {target:?} before move");
-        fs::remove_dir_all(target.as_path()).await?;
+    if target.remove().await? {
+        tracing::debug!("Removed incomplete install at {target:?} before move");
     }
 
     // Atomic rename (lock is still held)
@@ -876,7 +875,7 @@ mod tests {
         let cache = cache_root(&root);
         let source = make_source(&cache, b"new").await;
 
-        let target = cache.join("node").join("1.0.0");
+        let target = ManagedDir::new(&cache, ["node", "1.0.0"]).unwrap();
         let binary = target.join("bin").join("node");
 
         let _lock = lock_installation(&target, "1.0.0").await.unwrap();
@@ -892,7 +891,7 @@ mod tests {
         let source = make_source(&cache, b"new").await;
 
         // Stale install: directory exists but the binary is missing.
-        let target = cache.join("node").join("1.0.0");
+        let target = ManagedDir::new(&cache, ["node", "1.0.0"]).unwrap();
         tokio::fs::create_dir_all(target.join("leftover").as_path()).await.unwrap();
         let binary = target.join("bin").join("node");
 
@@ -912,7 +911,7 @@ mod tests {
         let source = make_source(&cache, b"ours").await;
 
         // A peer's complete install already at the target.
-        let target = cache.join("node").join("1.0.0");
+        let target = ManagedDir::new(&cache, ["node", "1.0.0"]).unwrap();
         let binary = target.join("bin").join("node");
         tokio::fs::create_dir_all(target.join("bin").as_path()).await.unwrap();
         tokio::fs::write(binary.as_path(), b"peer").await.unwrap();

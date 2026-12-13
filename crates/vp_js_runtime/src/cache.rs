@@ -1,5 +1,6 @@
 //! Cache directory utilities for JavaScript runtimes.
 
+use vp_shared::ManagedDir;
 use vt_path::{AbsolutePath, AbsolutePathBuf};
 use vt_str::Str;
 
@@ -18,8 +19,11 @@ pub(crate) fn runtime_root() -> AbsolutePathBuf {
     vp_shared::EnvConfig::get().dirs.data.join("js_runtime")
 }
 
-pub(crate) fn staging_dir(runtime_dir: &AbsolutePath, version: &str) -> AbsolutePathBuf {
-    runtime_dir.join(vt_str::format!(".{version}{STAGING_SUFFIX}"))
+pub(crate) fn staging_dir(
+    runtime_dir: &AbsolutePath,
+    version: &str,
+) -> std::io::Result<ManagedDir> {
+    ManagedDir::new(runtime_dir, [vt_str::format!(".{version}{STAGING_SUFFIX}").as_str()])
 }
 
 /// Remove download staging left behind by interrupted runtime installs.
@@ -42,7 +46,8 @@ pub async fn remove_abandoned_downloads() -> Result<usize, Error> {
         }
         let file_name = entry.file_name();
         let Some(name) = file_name.to_str() else { continue };
-        let path = cache_dir.join(name);
+        // Leave entries alone whose names cannot be removed as managed directories.
+        let Ok(path) = ManagedDir::new(&cache_dir, [name]) else { continue };
         if name.starts_with(".tmp") {
             removed += remove_unlocked_legacy_staging_dir(&cache_dir, &path).await?;
         } else if !name.starts_with('.') {
@@ -61,7 +66,7 @@ pub async fn remove_abandoned_downloads() -> Result<usize, Error> {
 /// removed, which only matters when both versions share one `VP_HOME` at once.
 async fn remove_unlocked_legacy_staging_dir(
     cache_dir: &AbsolutePath,
-    dir: &AbsolutePath,
+    dir: &ManagedDir,
 ) -> Result<usize, Error> {
     let Some(version) = legacy_staging_version(dir).await? else { return Ok(0) };
     let node_dir = cache_dir.join("node");
@@ -112,7 +117,9 @@ async fn remove_unlocked_staging_dirs(runtime_dir: &AbsolutePath) -> Result<usiz
         let Some(_lock) = vp_shared::file_lock::try_lock_exclusive(&lock_path).await? else {
             continue;
         };
-        removed += usize::from(remove_dir_best_effort(&runtime_dir.join(name)).await);
+        if let Ok(dir) = ManagedDir::new(runtime_dir, [name]) {
+            removed += usize::from(remove_dir_best_effort(&dir).await);
+        }
     }
     Ok(removed)
 }
@@ -125,10 +132,9 @@ async fn read_dir_if_exists(path: &AbsolutePath) -> Result<Option<tokio::fs::Rea
     }
 }
 
-pub(crate) async fn remove_dir_best_effort(path: &AbsolutePath) -> bool {
-    match tokio::fs::remove_dir_all(path).await {
-        Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
+pub(crate) async fn remove_dir_best_effort(path: &ManagedDir) -> bool {
+    match path.remove().await {
+        Ok(removed) => removed,
         Err(error) => {
             tracing::warn!("Failed to remove {path:?}: {error}");
             false

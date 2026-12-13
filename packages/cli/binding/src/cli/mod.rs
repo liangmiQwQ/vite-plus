@@ -561,13 +561,7 @@ async fn execute_pm_command(
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        ffi::OsStr,
-        fs,
-        path::PathBuf,
-        sync::Arc,
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use std::{ffi::OsStr, fs, path::PathBuf, sync::Arc};
 
     use vt::config::UserRunConfig;
     use vt_casefold::EnvName;
@@ -650,10 +644,11 @@ mod tests {
 
     #[tokio::test]
     async fn ignores_invalid_explicit_package_manager() {
-        let suffix =
-            SystemTime::now().duration_since(UNIX_EPOCH).expect("time should be valid").as_nanos();
-        let temp_dir = std::env::temp_dir().join(format!("vite-plus-invalid-pm-{suffix}"));
-        fs::create_dir_all(&temp_dir).expect("temp dir should be created");
+        let temp = tempfile::Builder::new()
+            .prefix("vite-plus-invalid-pm-")
+            .tempdir()
+            .expect("temp dir should be created");
+        let temp_dir = temp.path().to_path_buf();
         fs::write(
             temp_dir.join("package.json"),
             r#"{"name":"fixture","packageManager":"unknown@1.0.0"}"#,
@@ -668,16 +663,17 @@ mod tests {
             .expect("package manager preflight errors should not fail direct commands");
 
         assert_eq!(vt::get_path_env(&updated), vt::get_path_env(&envs));
-        fs::remove_dir_all(temp_dir).expect("temp dir should be removed");
     }
 
     #[tokio::test]
     async fn stops_when_the_pinned_package_manager_fails_its_integrity_check() {
         use httpmock::prelude::*;
 
-        let suffix =
-            SystemTime::now().duration_since(UNIX_EPOCH).expect("time should be valid").as_nanos();
-        let temp_dir = std::env::temp_dir().join(format!("vite-plus-bad-hash-{suffix}"));
+        let temp = tempfile::Builder::new()
+            .prefix("vite-plus-bad-hash-")
+            .tempdir()
+            .expect("temp dir should be created");
+        let temp_dir = temp.path().to_path_buf();
         let vp_home = temp_dir.join("vp-home");
         fs::create_dir_all(&vp_home).expect("VP_HOME should be created");
         // A global install in managed mode lets the local CLI use its package managers.
@@ -718,7 +714,6 @@ mod tests {
                     matches!(result, Err(Error::PackageManagerHashMismatch(_))),
                     "an integrity failure must reach the user instead of a missing command: {result:?}"
                 );
-                fs::remove_dir_all(temp_dir).expect("temp dir should be removed");
             },
         )
         .await;
@@ -747,10 +742,11 @@ mod tests {
 
     #[tokio::test]
     async fn ignores_lockfile_without_explicit_package_manager() {
-        let suffix =
-            SystemTime::now().duration_since(UNIX_EPOCH).expect("time should be valid").as_nanos();
-        let temp_dir = std::env::temp_dir().join(format!("vite-plus-no-pm-{suffix}"));
-        fs::create_dir_all(&temp_dir).expect("temp dir should be created");
+        let temp = tempfile::Builder::new()
+            .prefix("vite-plus-no-pm-")
+            .tempdir()
+            .expect("temp dir should be created");
+        let temp_dir = temp.path().to_path_buf();
         fs::write(temp_dir.join("package.json"), r#"{"name":"fixture"}"#)
             .expect("package.json should be written");
         fs::write(temp_dir.join("pnpm-lock.yaml"), "lockfileVersion: '9.0'\n")
@@ -768,7 +764,6 @@ mod tests {
             fs::read_to_string(temp_dir.join("package.json")).expect("package.json should exist"),
             r#"{"name":"fixture"}"#
         );
-        fs::remove_dir_all(temp_dir).expect("temp dir should be removed");
     }
 
     #[test]

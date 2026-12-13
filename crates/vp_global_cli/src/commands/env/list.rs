@@ -1,8 +1,4 @@
-use std::{
-    collections::BTreeMap,
-    path::{Path, PathBuf},
-    process::ExitStatus,
-};
+use std::{collections::BTreeMap, path::Path, process::ExitStatus};
 
 use console::style;
 use serde::Serialize;
@@ -10,7 +6,8 @@ use vp_pm_cli::{
     PackageManagerType, VERIFIED_NAMESPACE, cached_dist_tag_version, installed_package_manager_dir,
     is_package_manager_dist_tag, package_manager_bin_path,
 };
-use vt_path::AbsolutePathBuf;
+use vp_shared::ManagedDir;
+use vt_path::{AbsolutePath, AbsolutePathBuf};
 
 use super::{config, package_manager, spec::EnvScope};
 use crate::error::Error;
@@ -211,8 +208,14 @@ pub(super) fn merged_package_manager_versions(family_dir: &Path) -> Vec<String> 
 /// the version-directory root and the pinned installs under the verified
 /// namespace. `family_dir` is `<data>/package_manager/<name>`. Shared by `clean`
 /// and `uninstall` so the layout lives in one place.
-pub(super) fn package_manager_version_dirs(family_dir: &Path, version: &str) -> Vec<PathBuf> {
-    vec![family_dir.join(version), family_dir.join(VERIFIED_NAMESPACE).join(version)]
+pub(super) fn package_manager_version_dirs(
+    family_dir: &AbsolutePath,
+    version: &str,
+) -> std::io::Result<[ManagedDir; 2]> {
+    Ok([
+        ManagedDir::new(family_dir, [version])?,
+        ManagedDir::new(family_dir, [VERIFIED_NAMESPACE, version])?,
+    ])
 }
 
 fn print_section(title: &str, versions: &[InstalledVersionJson], node: bool) {

@@ -5,6 +5,7 @@ use std::collections::HashSet;
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use uuid::{Uuid, Version};
+use vp_shared::ManagedDir;
 use vt_path::AbsolutePathBuf;
 
 use super::config::get_packages_dir;
@@ -146,29 +147,33 @@ impl PackageMetadata {
     }
 
     /// Get the package installation prefix.
-    pub fn installation_dir(&self) -> Result<AbsolutePathBuf, Error> {
+    pub fn installation_dir(&self) -> Result<ManagedDir, Error> {
         Self::installation_dir_for(&self.name, &self.install_id)
     }
 
     /// Resolve an installation prefix, including both legacy layouts.
-    pub fn installation_dir_for(
-        package_name: &str,
-        install_id: &str,
-    ) -> Result<AbsolutePathBuf, Error> {
+    ///
+    /// The prefix is a [`ManagedDir`] under the packages directory, so even a
+    /// name that passed validation by mistake cannot select a directory
+    /// elsewhere for removal.
+    pub fn installation_dir_for(package_name: &str, install_id: &str) -> Result<ManagedDir, Error> {
         validate_package_name(package_name)?;
         let packages_dir = get_packages_dir()?;
-        let package_dir = packages_dir.join(package_name);
-        if install_id.is_empty() {
-            Ok(package_dir)
-        } else if is_nested_install_id(install_id) {
-            Ok(package_dir.join(install_id))
+        let legacy_name;
+        let mut names: Vec<&str> = if install_id.is_empty() || is_nested_install_id(install_id) {
+            package_name.split('/').collect()
         } else if is_legacy_install_id(install_id) {
-            Ok(packages_dir.join(format!("{package_name}{install_id}")))
+            legacy_name = format!("{package_name}{install_id}");
+            legacy_name.split('/').collect()
         } else {
-            Err(Error::ConfigError(
+            return Err(Error::ConfigError(
                 format!("Invalid global package install ID: {install_id}").into(),
-            ))
+            ));
+        };
+        if is_nested_install_id(install_id) {
+            names.push(install_id);
         }
+        Ok(ManagedDir::new(&packages_dir, names)?)
     }
 
     /// Get the metadata file path for a package.

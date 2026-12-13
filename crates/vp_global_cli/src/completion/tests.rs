@@ -1,5 +1,7 @@
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use vp_shared::ManagedDir;
+use vt_path::AbsolutePath;
 
 use super::*;
 
@@ -343,7 +345,8 @@ fn loads_cli_dependency_before_project_vitest_and_can_use_project_fallback() {
         .unwrap();
         assert!(read_metadata(&dist, temp.path()).is_some());
     }
-    fs::remove_dir_all(dist.parent().unwrap().join("node_modules/vitest")).unwrap();
+    let package = AbsolutePath::new(dist.parent().unwrap()).unwrap();
+    ManagedDir::new(package, ["node_modules", "vitest"]).unwrap().remove_blocking().unwrap();
     assert!(read_metadata(&dist, temp.path()).is_none());
     fs::write(project_vitest.join("package.json"), r#"{"name":"vitest","version":"5.0.5"}"#)
         .unwrap();

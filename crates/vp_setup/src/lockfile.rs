@@ -304,7 +304,11 @@ mod tests {
             record_install(&directory).await.unwrap();
             assert!(!prepare(&source, &directory, "1.4.0", None).await.unwrap());
 
-            tokio::fs::remove_dir_all(directory.join("node_modules")).await.unwrap();
+            vp_shared::ManagedDir::new(&directory, ["node_modules"])
+                .unwrap()
+                .remove()
+                .await
+                .unwrap();
             assert!(prepare(&source, &directory, "1.4.0", None).await.unwrap());
         })
         .await;

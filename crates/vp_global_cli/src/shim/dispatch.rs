@@ -1629,7 +1629,7 @@ fn find_external_tool_on_path_in(
 #[cfg(test)]
 mod tests {
     use tempfile::TempDir;
-    use vp_shared::EnvConfig;
+    use vp_shared::{EnvConfig, ManagedDir};
 
     use super::*;
 
@@ -2319,7 +2319,8 @@ mod tests {
             #[cfg(windows)]
             assert!(bin_dir.join("test-cli.cmd").as_path().exists());
 
-            std::fs::remove_dir_all(&package_dir).unwrap();
+            let node_modules = package_dir.parent().unwrap();
+            ManagedDir::new(node_modules, ["test-package"]).unwrap().remove_blocking().unwrap();
             remove_npm_global_uninstall_links(&bins, &npm_prefix);
 
             assert!(std::fs::symlink_metadata(&link).is_err());
@@ -2391,7 +2392,8 @@ mod tests {
             );
             assert_eq!(std::fs::read(&metadata_path).unwrap(), metadata);
 
-            std::fs::remove_dir_all(&package_dir).unwrap();
+            let node_modules = package_dir.parent().unwrap();
+            ManagedDir::new(node_modules, ["test-package"]).unwrap().remove_blocking().unwrap();
             remove_npm_global_uninstall_links(&bins, &npm_prefix);
             assert!(std::fs::symlink_metadata(&link).is_err());
             assert!(!metadata_path.as_path().exists());

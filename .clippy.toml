@@ -13,6 +13,8 @@ disallowed-methods = [
   { path = "str::replacen", reason = "To avoid memory allocation, use `cow_utils::CowUtils::cow_replacen` instead." },
   { path = "std::env::current_dir", reason = "To get an `AbsolutePathBuf`, Use `vt_path::current_dir` instead." },
   { path = "std::process::ExitStatus::code", reason = "Returns None for signal-terminated processes on Unix. Use `vp_shared::exit_code_from_status` instead." },
+  { path = "std::fs::remove_dir_all", reason = "Remove Vite+ state through `vp_shared::ManagedDir`, which only builds paths strictly inside a managed root from validated directory names. Outside Vite+ state (temp dirs, test fixtures), add `#[expect(clippy::disallowed_methods, reason = \"...\")]` that names the owner." },
+  { path = "tokio::fs::remove_dir_all", reason = "Remove Vite+ state through `vp_shared::ManagedDir`, which only builds paths strictly inside a managed root from validated directory names. Outside Vite+ state (temp dirs, test fixtures), add `#[expect(clippy::disallowed_methods, reason = \"...\")]` that names the owner." },
   { path = "std::io::IsTerminal::is_terminal", reason = "Use `vt_powershell::is_stdin_terminal` for stdin, or `vp_shared::is_stdout_terminal` / `vp_shared::is_stderr_terminal`, which memoize the lookup." },
 ]
 

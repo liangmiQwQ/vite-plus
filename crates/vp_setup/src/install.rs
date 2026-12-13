@@ -15,7 +15,7 @@ use flate2::read::GzDecoder;
 use tar::Archive;
 use vp_js_runtime::{JsRuntimeType, download_runtime};
 use vp_pm_cli::{bootstrap_pnpm, npm_user_config_path};
-use vp_shared::EnvConfig;
+use vp_shared::{EnvConfig, ManagedDir};
 use vt_path::{AbsolutePath, AbsolutePathBuf};
 
 use crate::{DEFAULT_INSTALL_NODE_VERSION, error::Error, lockfile};
@@ -868,15 +868,13 @@ pub async fn create_version_dir(version_dir: &AbsolutePath) -> Result<bool, Erro
 }
 
 /// Remove a failed install only when [`create_version_dir`] created it.
-pub async fn discard_failed_version_dir(version_dir: &AbsolutePath, created: bool) {
+pub async fn discard_failed_version_dir(version_dir: &ManagedDir, created: bool) {
     if !created {
         tracing::debug!("Keeping existing version directory {}", version_dir.as_path().display());
         return;
     }
     tracing::debug!("Cleaning up failed install at {}", version_dir.as_path().display());
-    if let Err(error) = tokio::fs::remove_dir_all(version_dir).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
+    if let Err(error) = version_dir.remove().await {
         tracing::warn!("Failed to remove {}: {error}", version_dir.as_path().display());
     }
 }
@@ -893,7 +891,7 @@ pub async fn cleanup_old_versions(
     max_keep: usize,
     protected_versions: &[&str],
 ) -> Result<(), Error> {
-    let mut versions: Vec<(std::time::SystemTime, AbsolutePathBuf)> = Vec::new();
+    let mut versions: Vec<(std::time::SystemTime, ManagedDir)> = Vec::new();
 
     let mut entries = tokio::fs::read_dir(install_dir).await?;
     while let Some(entry) = entries.next_entry().await? {
@@ -904,23 +902,20 @@ pub async fn cleanup_old_versions(
         // semver build metadata (see `forced_reinstall_dir_name`), so they pass
         // this filter and get garbage-collected like any other version dir.
         if js_semver::Version::parse(&name_str).is_ok()
-            && has_wrapper_for_version(&entry.path(), &name_str).await
+            && let Some(version_dir) = owned_version_dir(install_dir, &name_str).await
         {
             let metadata = entry.metadata().await?;
             // Use creation time (birth time), fallback to modified time
             let time = metadata.created().unwrap_or_else(|_| {
                 metadata.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH)
             });
-            let path = AbsolutePathBuf::new(entry.path()).ok_or_else(|| {
-                Error::Setup(format!("Invalid absolute path: {}", entry.path().display()).into())
-            })?;
-            versions.push((time, path));
+            versions.push((time, version_dir));
         }
     }
 
     for path in versions_to_remove(versions, max_keep, protected_versions) {
         tracing::debug!("Cleaning up old version: {}", path.as_path().display());
-        if let Err(e) = tokio::fs::remove_dir_all(&path).await {
+        if let Err(e) = path.remove().await {
             tracing::warn!("Failed to remove {}: {}", path.as_path().display(), e);
         }
     }
@@ -928,19 +923,19 @@ pub async fn cleanup_old_versions(
     Ok(())
 }
 
-/// Whether `dir` holds the wrapper written by [`generate_wrapper_package_json`]
-/// for the version that `dir_name` names. Every installer has written it.
-async fn has_wrapper_for_version(dir: &Path, dir_name: &str) -> bool {
-    let Ok(content) = tokio::fs::read(dir.join("package.json")).await else {
-        return false;
-    };
-    let Ok(wrapper) = serde_json::from_slice::<serde_json::Value>(&content) else {
-        return false;
-    };
-    wrapper["name"] == "vp-global"
+/// Return `<install_dir>/<dir_name>` if it holds the wrapper written by
+/// [`generate_wrapper_package_json`] for the version that `dir_name` names.
+/// Every installer has written it. The data root can be shared, so this check
+/// is the only way cleanup obtains a directory that it may remove.
+async fn owned_version_dir(install_dir: &AbsolutePath, dir_name: &str) -> Option<ManagedDir> {
+    let dir = ManagedDir::new(install_dir, [dir_name]).ok()?;
+    let content = tokio::fs::read(dir.join("package.json")).await.ok()?;
+    let wrapper = serde_json::from_slice::<serde_json::Value>(&content).ok()?;
+    let owned = wrapper["name"] == "vp-global"
         && wrapper["dependencies"]["vite-plus"]
             .as_str()
-            .is_some_and(|version| is_install_dir_for_version(dir_name, version))
+            .is_some_and(|version| is_install_dir_for_version(dir_name, version));
+    owned.then_some(dir)
 }
 
 /// Select the version directories that [`cleanup_old_versions`] removes.
@@ -948,10 +943,10 @@ async fn has_wrapper_for_version(dir: &Path, dir_name: &str) -> bool {
 /// Kept apart from the directory scan so tests can supply exact creation times,
 /// which some filesystems record too coarsely (or not at all) to order fresh dirs.
 fn versions_to_remove(
-    mut versions: Vec<(SystemTime, AbsolutePathBuf)>,
+    mut versions: Vec<(SystemTime, ManagedDir)>,
     max_keep: usize,
     protected_versions: &[&str],
-) -> Vec<AbsolutePathBuf> {
+) -> Vec<ManagedDir> {
     // Sort newest first (by creation time, matching install.sh)
     versions.sort_by_key(|b| std::cmp::Reverse(b.0));
 
@@ -1344,7 +1339,10 @@ mod tests {
             .iter()
             .zip(0..)
             .map(|(name, secs)| {
-                (UNIX_EPOCH + std::time::Duration::from_secs(secs), install_dir.join(name))
+                (
+                    UNIX_EPOCH + std::time::Duration::from_secs(secs),
+                    ManagedDir::new(&install_dir, [*name]).unwrap(),
+                )
             })
             .collect();
         versions_to_remove(versions, max_keep, protected_versions)
@@ -1478,14 +1476,14 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let data = AbsolutePathBuf::new(temp.path().join("data")).unwrap();
 
-        let fresh = data.join("1.2.0");
+        let fresh = ManagedDir::new(&data, ["1.2.0"]).unwrap();
         let created = create_version_dir(&fresh).await.unwrap();
         assert!(created);
         discard_failed_version_dir(&fresh, created).await;
         assert!(!fresh.as_path().exists());
 
         // A kept version or rollback target survives a failed reinstall.
-        let existing = data.join("1.1.0");
+        let existing = ManagedDir::new(&data, ["1.1.0"]).unwrap();
         std::fs::create_dir_all(existing.join("bin")).unwrap();
         std::fs::write(existing.join("bin").join("vp"), "kept").unwrap();
         let created = create_version_dir(&existing).await.unwrap();
@@ -1520,7 +1518,8 @@ mod tests {
         assert!(content.contains("Registry output is not saved"));
 
         // Log should survive version_dir removal
-        tokio::fs::remove_dir_all(&version_dir).await.unwrap();
+        let data = AbsolutePath::new(temp.path()).unwrap();
+        ManagedDir::new(data, ["0.1.15"]).unwrap().remove().await.unwrap();
         assert!(log_path.as_path().exists(), "upgrade.log should survive version_dir cleanup");
     }
 

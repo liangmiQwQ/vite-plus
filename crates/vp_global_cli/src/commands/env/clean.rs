@@ -3,10 +3,10 @@
 //! Handles `vp env clean` by removing unused Node.js runtimes and all managed
 //! package manager installs.
 
-use std::{path::Path, process::ExitStatus};
+use std::process::ExitStatus;
 
 use vp_pm_cli::{PackageManagerType, resolve_package_manager_version_for_cwd};
-use vp_shared::output;
+use vp_shared::{ManagedDir, output};
 use vt_path::{AbsolutePath, AbsolutePathBuf};
 
 use super::{
@@ -31,7 +31,7 @@ pub async fn execute(cwd: AbsolutePathBuf, scope: Option<String>) -> Result<Exit
         // still runs when resolving the protected versions fails offline.
         let downloads = vp_js_runtime::remove_abandoned_downloads().await;
         if let Some(protected_versions) = protected_node_versions(&cwd).await? {
-            let removed = clean_node_runtimes(node_dir.as_path(), &protected_versions).await?;
+            let removed = clean_node_runtimes(&node_dir, &protected_versions).await?;
             output::success(&format!("Removed {removed} Node.js runtime{}", plural(removed)));
         }
         let downloads = downloads?;
@@ -55,12 +55,8 @@ pub async fn execute(cwd: AbsolutePathBuf, scope: Option<String>) -> Result<Exit
                     continue;
                 }
             };
-            removed += clean_package_managers(
-                package_manager_dir.as_path(),
-                &[kind],
-                &[(kind, protected)],
-            )
-            .await?;
+            removed +=
+                clean_package_managers(&package_manager_dir, &[kind], &[(kind, protected)]).await?;
         }
         output::success(&format!("Removed {removed} package manager install{}", plural(removed)));
     }
@@ -109,15 +105,17 @@ async fn protected_node_versions(cwd: &AbsolutePath) -> Result<Option<Vec<String
 }
 
 async fn clean_node_runtimes(
-    node_dir: &Path,
+    node_dir: &AbsolutePath,
     protected_versions: &[String],
 ) -> Result<usize, Error> {
     let mut removed = 0;
-    for version in list_installed_versions(node_dir) {
+    for version in list_installed_versions(node_dir.as_path()) {
         if protected_versions.iter().any(|protected| protected == &version) {
             continue;
         }
-        if remove_dir_all_if_exists(node_dir.join(&version).as_path()).await? {
+        // A name that is not a single directory name is not a Vite+ install.
+        let Ok(dir) = ManagedDir::new(node_dir, [version.as_str()]) else { continue };
+        if dir.remove().await? {
             removed += 1;
         }
     }
@@ -125,7 +123,7 @@ async fn clean_node_runtimes(
 }
 
 async fn clean_package_managers(
-    package_manager_dir: &Path,
+    package_manager_dir: &AbsolutePath,
     selected: &[PackageManagerType],
     protected: &[(PackageManagerType, Vec<String>)],
 ) -> Result<usize, Error> {
@@ -137,15 +135,16 @@ async fn clean_package_managers(
             .find(|(protected_kind, _)| protected_kind == kind)
             .map(|(_, versions)| versions.as_slice())
             .unwrap_or_default();
-        for version in merged_package_manager_versions(&family) {
+        for version in merged_package_manager_versions(family.as_path()) {
             if protected_versions.contains(&version) {
                 continue;
             }
             // Remove the unpinned and pinned locations for the version, counting the
             // version once.
+            let Ok(dirs) = package_manager_version_dirs(&family, &version) else { continue };
             let mut version_removed = false;
-            for dir in package_manager_version_dirs(&family, &version) {
-                version_removed |= remove_dir_all_if_exists(&dir).await?;
+            for dir in dirs {
+                version_removed |= dir.remove().await?;
             }
             if version_removed {
                 removed += 1;
@@ -153,14 +152,6 @@ async fn clean_package_managers(
         }
     }
     Ok(removed)
-}
-
-async fn remove_dir_all_if_exists(path: &Path) -> Result<bool, Error> {
-    match tokio::fs::remove_dir_all(path).await {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(e.into()),
-    }
 }
 
 fn push_unique_version(versions: &mut Vec<String>, version: String) {
@@ -188,12 +179,10 @@ mod tests {
         tokio::fs::create_dir_all(node_dir.join("22.18.0")).await.unwrap();
         tokio::fs::create_dir_all(node_dir.join("24.11.0")).await.unwrap();
 
-        let removed = clean_node_runtimes(
-            node_dir.as_path(),
-            &["20.18.0".to_string(), "24.11.0".to_string()],
-        )
-        .await
-        .unwrap();
+        let removed =
+            clean_node_runtimes(&node_dir, &["20.18.0".to_string(), "24.11.0".to_string()])
+                .await
+                .unwrap();
 
         assert_eq!(removed, 1);
         assert!(node_dir.join("20.18.0").as_path().exists());
@@ -256,7 +245,7 @@ mod tests {
         tokio::fs::write(package_manager_dir.join("pnpm").join("10.0.0.lock"), "").await.unwrap();
 
         let removed = clean_package_managers(
-            package_manager_dir.as_path(),
+            &package_manager_dir,
             &[PackageManagerType::Npm, PackageManagerType::Pnpm],
             &[(PackageManagerType::Pnpm, vec!["10.0.0".into()])],
         )

@@ -503,6 +503,10 @@ fn clean_affected_profiles(affected_profiles: &[AffectedProfile]) {
 
 /// Remove a vite-plus root directory.
 #[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "removes a whole root that `validate_delete_roots` and `RemovalPlan` verified; a `ManagedDir` cannot name a root"
+)]
 fn remove_vite_plus_dir(home_dir: &AbsolutePathBuf) -> Result<(), Error> {
     match std::fs::remove_dir_all(home_dir) {
         Ok(()) => {
@@ -702,6 +706,10 @@ pub(crate) fn maybe_run_deferred_delete_helper(
 }
 
 #[cfg(windows)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "removes a verified root that the parent renamed to the exact `removing-<pid>-<nonce>` path that `parse_deferred_delete_args` accepts"
+)]
 fn remove_tree_with_retries(path: &Path) -> std::io::Result<()> {
     let mut last_error = None;
     for attempt in 0..DEFERRED_DELETE_ATTEMPTS {

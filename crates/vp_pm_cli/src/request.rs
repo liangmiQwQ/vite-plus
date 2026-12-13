@@ -14,7 +14,7 @@ use sha2::{Digest, Sha224, Sha256, Sha512};
 use tar::Archive;
 use tokio::{fs, io::AsyncWriteExt};
 use vp_error::Error;
-use vp_shared::progress::Progress;
+use vp_shared::{ManagedDir, progress::Progress};
 
 use crate::config::NpmConfig;
 
@@ -517,7 +517,7 @@ pub(crate) struct TgzDownload<'a> {
 /// A failed attempt is retried from a clean `target_dir`.
 pub(crate) async fn download_and_extract_tgz(
     download: TgzDownload<'_>,
-    target_dir: impl AsRef<Path>,
+    target_dir: &ManagedDir,
     npm_config: &NpmConfig,
 ) -> Result<(), Error> {
     if let Unpack::Entry { path, .. } = download.unpack
@@ -529,7 +529,6 @@ pub(crate) async fn download_and_extract_tgz(
         ));
     }
 
-    let target_dir = target_dir.as_ref().to_path_buf();
     tracing::debug!(
         "Start download and extract {} to {:?}",
         vp_shared::RedactedUrl::new(&download.url),
@@ -543,7 +542,7 @@ pub(crate) async fn download_and_extract_tgz(
     // attempt. A 404 (version not found) and permanent config errors fail fast
     // and propagate unchanged so the caller in `package_manager.rs` can map a
     // 404 to `PackageManagerVersionNotFound`.
-    (|| async { download_and_extract_tgz_once(download, &target_dir, npm_config).await })
+    (|| async { download_and_extract_tgz_once(download, target_dir, npm_config).await })
         .retry(
             ExponentialBuilder::default()
                 .with_jitter()
@@ -560,13 +559,11 @@ pub(crate) async fn download_and_extract_tgz(
 /// partially-extracted or corrupt prior attempt cannot interfere with a retry.
 async fn download_and_extract_tgz_once(
     download: TgzDownload<'_>,
-    target_dir: &Path,
+    target_dir: &ManagedDir,
     npm_config: &NpmConfig,
 ) -> Result<(), Error> {
     // Reset target directory so a partial prior attempt can't interfere.
-    if fs::try_exists(target_dir).await.unwrap_or(false) {
-        fs::remove_dir_all(target_dir).await?;
-    }
+    target_dir.remove().await?;
     fs::create_dir_all(target_dir).await?;
 
     // Download the tgz file with a single attempt (no internal retry). The
@@ -584,7 +581,7 @@ async fn download_and_extract_tgz_once(
     match download.unpack {
         Unpack::All => {
             let tgz_file_for_extract = tgz_file.clone();
-            let target_dir_for_extract = target_dir.to_path_buf();
+            let target_dir_for_extract = target_dir.to_absolute_path_buf();
             tokio::task::spawn_blocking(move || {
                 extract_tgz(&tgz_file_for_extract, &target_dir_for_extract)
             })
@@ -1264,6 +1261,12 @@ mod tests {
         mock.assert_hits(3);
     }
 
+    /// `<temp_dir>/extracted`, the download target for the tests below.
+    fn extract_target(temp_dir: &TempDir) -> ManagedDir {
+        ManagedDir::new(vt_path::AbsolutePath::new(temp_dir.path()).unwrap(), ["extracted"])
+            .unwrap()
+    }
+
     #[tokio::test]
     async fn test_download_and_extract_tgz() {
         // Start a mock server
@@ -1281,7 +1284,7 @@ mod tests {
         let url = vt_str::format!("{}/test-package.tgz", server.base_url());
         let result = download_and_extract_tgz(
             TgzDownload { url: &url, archive_digest: None, unpack: Unpack::All, message: None },
-            &target_dir,
+            &extract_target(&temp_dir),
             &NpmConfig { values: Default::default() },
         )
         .await;
@@ -1330,7 +1333,7 @@ mod tests {
                     unpack: Unpack::Entry { path, digest },
                     message: None,
                 },
-                &target_dir,
+                &extract_target(&temp_dir),
                 &NpmConfig { values: Default::default() },
             )
             .await;
@@ -1366,12 +1369,11 @@ mod tests {
         });
 
         let temp_dir = TempDir::new().unwrap();
-        let target_dir = temp_dir.path().join("extracted");
         let url = vt_str::format!("{}/corrupt.tgz", server.base_url());
 
         let result = download_and_extract_tgz(
             TgzDownload { url: &url, archive_digest: None, unpack: Unpack::All, message: None },
-            &target_dir,
+            &extract_target(&temp_dir),
             &NpmConfig { values: Default::default() },
         )
         .await;
@@ -1396,7 +1398,6 @@ mod tests {
         });
 
         let temp_dir = TempDir::new().unwrap();
-        let target_dir = temp_dir.path().join("extracted");
         let url = vt_str::format!("{}/mismatch.tgz", server.base_url());
         let wrong_hash = "sha512.0000000000000000000000000000000000000000000000000000000000000000\
              0000000000000000000000000000000000000000000000000000000000000000";
@@ -1408,7 +1409,7 @@ mod tests {
                 unpack: Unpack::All,
                 message: None,
             },
-            &target_dir,
+            &extract_target(&temp_dir),
             &NpmConfig { values: Default::default() },
         )
         .await;

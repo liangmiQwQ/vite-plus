@@ -1,6 +1,7 @@
-use std::{path::PathBuf, process::ExitStatus};
+use std::process::ExitStatus;
 
 use vp_pm_cli::{download_package_manager_for_cwd, resolve_package_manager_version_for_cwd};
+use vp_shared::ManagedDir;
 use vt_path::AbsolutePathBuf;
 
 use super::{
@@ -116,34 +117,29 @@ pub(crate) async fn uninstall(specs: Vec<String>) -> Result<ExitStatus, Error> {
     // Each target is one logical install with the directories that hold it. A Node
     // runtime has one; a package-manager version has an unpinned directory and a
     // verified-namespace directory, both from `package_manager_version_dirs`.
-    let mut targets: Vec<(String, Vec<PathBuf>)> = Vec::new();
+    let mut targets: Vec<(String, Vec<ManagedDir>)> = Vec::new();
     if let Some(version) = node {
+        let node_dir = vp_js_runtime::JsRuntime::managed_dir(vp_js_runtime::JsRuntimeType::Node);
         targets.push((
             format!("Node.js v{version}"),
-            vec![
-                vp_js_runtime::JsRuntime::managed(vp_js_runtime::JsRuntimeType::Node, &version)
-                    .install_dir
-                    .into_path_buf(),
-            ],
+            vec![ManagedDir::new(&node_dir, [version.as_str()])?],
         ));
     }
     if let Some((kind, version)) = package_manager {
         let family = home.join("package_manager").join(kind.to_string());
         targets.push((
             format!("{kind} v{version}"),
-            package_manager_version_dirs(family.as_path(), &version),
+            package_manager_version_dirs(&family, &version)?.into(),
         ));
     }
     for (label, dirs) in &targets {
-        if !dirs.iter().any(|dir| dir.exists()) {
+        if !dirs.iter().any(|dir| dir.as_path().exists()) {
             return Err(Error::Other(format!("{label} is not installed").into()));
         }
     }
     for (label, dirs) in targets {
         for dir in dirs {
-            if dir.exists() {
-                tokio::fs::remove_dir_all(&dir).await?;
-            }
+            dir.remove().await?;
         }
         vp_shared::output::print_stdout_line(format_args!("Uninstalled {label}"));
     }

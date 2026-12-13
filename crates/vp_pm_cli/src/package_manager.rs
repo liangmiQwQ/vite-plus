@@ -13,9 +13,8 @@ use std::{
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::fs::remove_dir_all;
 use vp_error::Error;
-use vp_shared::OnFail;
+use vp_shared::{ManagedDir, OnFail};
 use vt_path::{AbsolutePath, AbsolutePathBuf};
 use vt_str::Str;
 use vt_workspace::{WorkspaceFile, WorkspaceRoot, find_workspace_root};
@@ -281,7 +280,7 @@ fn origin_fingerprint(origin: &str) -> String {
 /// copy is moved into place. Replacing only `install_dir` leaves sibling installs
 /// of the same version (other keys, or the unpinned install) untouched.
 async fn publish_install(
-    install_dir: AbsolutePathBuf,
+    install_dir: ManagedDir,
     target_dir_tmp: &Path,
     bin_name: &str,
     package_name: Str,
@@ -289,16 +288,16 @@ async fn publish_install(
 ) -> Result<(AbsolutePathBuf, Str, Str), Error> {
     if is_package_manager_install_complete(&install_dir, bin_name)? {
         tracing::debug!("{bin_name} install already complete after lock, reuse it");
-        return Ok((install_dir, package_name, version));
+        return Ok((install_dir.to_absolute_path_buf(), package_name, version));
     }
     // Create the install's parent now, so a failed install never leaves an empty
     // version directory behind. The staged copy is moved in as the final step.
     if let Some(parent) = install_dir.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    remove_dir_all_force(&install_dir).await?;
+    install_dir.remove().await?;
     tokio::fs::rename(target_dir_tmp.join(bin_name), install_dir.as_path()).await?;
-    Ok((install_dir, package_name, version))
+    Ok((install_dir.to_absolute_path_buf(), package_name, version))
 }
 
 /// Path of the Yarn CLI inside `@yarnpkg/cli-dist`, relative to the package root.
@@ -999,6 +998,24 @@ pub async fn resolve_environment_package_manager(
     )
     .await?;
     Ok(Some(resolution))
+}
+
+/// [`package_manager_install_dir`] as a [`ManagedDir`]. A version or cache key
+/// that is not a single directory name fails here, so publishing an install
+/// cannot replace a directory outside `<DATA>/package_manager`.
+fn managed_package_manager_install_dir(
+    package_manager_type: PackageManagerType,
+    version: &str,
+    cache_key: Option<&str>,
+) -> std::io::Result<ManagedDir> {
+    let bin_name = package_manager_type.to_string();
+    let root = vp_shared::EnvConfig::get().dirs.data.join("package_manager");
+    match cache_key {
+        Some(key) => {
+            ManagedDir::new(&root, [bin_name.as_str(), VERIFIED_NAMESPACE, version, key, &bin_name])
+        }
+        None => ManagedDir::new(&root, [bin_name.as_str(), version, &bin_name]),
+    }
 }
 
 /// Return the managed install directory for a package manager version. A pinned
@@ -2007,7 +2024,7 @@ async fn download_package_manager_inner(
     };
     download_and_extract_tgz(
         TgzDownload { url: &tgz_url, archive_digest, unpack, message: Some(&download_message) },
-        &target_dir_tmp,
+        &ManagedDir::temp_dir(&tmp_dir),
         npm_config,
     )
     .await
@@ -2049,6 +2066,8 @@ async fn download_package_manager_inner(
 
     // Publish the staged install, or reuse the directory if another process won
     // the race and filled it first.
+    let install_dir =
+        managed_package_manager_install_dir(package_manager_type, &version, cache_key.as_deref())?;
     publish_install(install_dir, &target_dir_tmp, &bin_name, package_name, version).await
 }
 
@@ -2183,7 +2202,7 @@ async fn download_native_package_manager(
             unpack: Unpack::All,
             message: Some(&download_message),
         },
-        &target_dir_tmp,
+        &ManagedDir::temp_dir(&tmp_dir),
         npm_config,
     )
     .await
@@ -2205,10 +2224,10 @@ async fn download_native_package_manager(
 
     // The platform package extracts to `package/`. Bun keeps its binary in
     // `package/bin/`, while pnpm keeps it at the package root.
-    let package_dir = target_dir_tmp.join("package");
+    let package_dir = ManagedDir::temp_dir(&tmp_dir).child("package")?;
     let native_bin_src = match package_manager_type {
         PackageManagerType::Bun => package_dir.join("bin"),
-        _ => package_dir.clone(),
+        _ => package_dir.to_absolute_path_buf(),
     }
     .join(format!("{bin_name}{}", env::consts::EXE_SUFFIX));
 
@@ -2224,7 +2243,7 @@ async fn download_native_package_manager(
     }
 
     // Clean up the extracted package directory
-    remove_dir_all_force(&package_dir).await?;
+    package_dir.remove().await?;
 
     // Finish shims before publishing the directory to lock-free cache readers.
     tracing::debug!("Create native shim files for {bin_name}");
@@ -2240,6 +2259,8 @@ async fn download_native_package_manager(
     let _lock = vp_shared::file_lock::lock_exclusive(&lock_path).await?;
     tracing::debug!("Lock acquired: {:?}", lock_path);
 
+    let install_dir =
+        managed_package_manager_install_dir(package_manager_type, version, cache_key.as_deref())?;
     publish_install(install_dir, &target_dir_tmp, &bin_name, package_name, version.clone()).await
 }
 
@@ -2332,7 +2353,7 @@ async fn verify_pin_and_fetch_platform_integrity(
                 unpack: Unpack::All,
                 message: Some(&verify_message),
             },
-            verify_dir.path(),
+            &ManagedDir::temp_dir(&verify_dir),
             npm_config,
         )
         .await
@@ -2426,20 +2447,6 @@ async fn create_pnpm_native_shim_files(bin_prefix: &AbsolutePath) -> Result<(), 
     shim::write_native_shims_with_args(&native_bin, &bin_prefix.join("pnpx"), &["dlx"]).await?;
 
     Ok(())
-}
-
-/// Remove the directory and all its contents.
-/// Ignore the error if the directory is not found.
-async fn remove_dir_all_force(path: impl AsRef<Path>) -> Result<(), std::io::Error> {
-    let path = path.as_ref();
-    remove_dir_all(path).await.or_else(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound {
-            Ok(())
-        } else {
-            tracing::error!("remove_dir_all_force path: {:?} error: {e:?}", path);
-            Err(e)
-        }
-    })
 }
 
 /// Create shim files for the package manager.
@@ -3274,6 +3281,28 @@ mod tests {
             });
         }
         build_with_registry(builder, &server, vp_home.path()).await
+    }
+
+    #[test]
+    fn test_managed_install_dir_matches_install_dir_and_rejects_escaping_versions() {
+        let temp_dir = create_temp_dir();
+        EnvConfig::with_vars([(env_vars::VP_HOME, temp_dir.path())], |_| {
+            for key in [None, Some("sha256.abc")] {
+                let managed =
+                    managed_package_manager_install_dir(PackageManagerType::Pnpm, "10.0.0", key)
+                        .unwrap();
+                let install_dir =
+                    package_manager_install_dir(PackageManagerType::Pnpm, "10.0.0", key);
+                assert_eq!(managed.as_path(), install_dir.as_path());
+            }
+            for version in ["..", "../x", "/tmp/x"] {
+                assert!(
+                    managed_package_manager_install_dir(PackageManagerType::Pnpm, version, None)
+                        .is_err(),
+                    "accepted {version:?}"
+                );
+            }
+        });
     }
 
     fn find_cached_pnpm(vp_home: &AbsolutePath) -> Option<Str> {

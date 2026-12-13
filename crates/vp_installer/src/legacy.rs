@@ -1,8 +1,8 @@
 //! Compatibility installation for binaries without first-start self-setup support.
 
 use vp_setup::{VP_BINARY_NAME, install};
-use vp_shared::VpDirs;
-use vt_path::AbsolutePathBuf;
+use vp_shared::{ManagedDir, VpDirs};
+use vt_path::{AbsolutePath, AbsolutePathBuf};
 
 use super::{cli, print_info, print_warn};
 
@@ -39,7 +39,7 @@ pub(super) async fn install(
 
     if !same_version {
         let install_dir = &dirs.data;
-        let version_dir = install_dir.join(target_version);
+        let version_dir = ManagedDir::new(install_dir, [target_version])?;
         let created = install::create_version_dir(&version_dir).await?;
 
         let result = install_new_version(
@@ -110,7 +110,7 @@ pub(super) async fn install(
 async fn install_new_version(
     opts: &cli::Options,
     platform_data: &[u8],
-    version_dir: &AbsolutePathBuf,
+    version_dir: &AbsolutePath,
     install_dir: &AbsolutePathBuf,
     version: &str,
     has_previous: bool,
