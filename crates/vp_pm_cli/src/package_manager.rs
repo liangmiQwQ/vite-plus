@@ -352,8 +352,10 @@ pub enum PackageManagerSource {
     DevEnginesPackageManager,
     /// Lockfiles or package-manager config files
     LockfileOrConfig,
-    /// The configured `vp env default` version, or the family a caller falls back to
+    /// The configured `vp env default` version
     Default,
+    /// The family a caller falls back to when nothing selects one, with a placeholder version
+    CallerFamily,
     /// The latest release, when nothing else selects a version
     Fallback,
 }
@@ -366,13 +368,13 @@ impl PackageManagerSource {
             Self::PackageManagerField => "packageManager",
             Self::DevEnginesPackageManager => "devEngines.packageManager",
             Self::LockfileOrConfig => "lockfile or config",
-            Self::Default => "default",
+            Self::Default | Self::CallerFamily => "default",
             Self::Fallback => "registry fallback",
         }
     }
 
-    /// Whether the source declares a version. A lockfile or config file selects only the
-    /// family, so the family's default or fallback supplies the version.
+    /// Whether the source declares a version. A lockfile or config file, or a caller's
+    /// fallback family, selects only the family, so its default or fallback supplies the version.
     #[must_use]
     pub const fn declares_version(self) -> bool {
         match self {
@@ -381,7 +383,7 @@ impl PackageManagerSource {
             | Self::DevEnginesPackageManager
             | Self::Default
             | Self::Fallback => true,
-            Self::LockfileOrConfig => false,
+            Self::LockfileOrConfig | Self::CallerFamily => false,
         }
     }
 }
@@ -431,7 +433,12 @@ impl PackageManagerBuilder {
                 }
                 (Err(vt_workspace::Error::PackageJsonNotFound(_)), Some(package_manager_type)) => {
                     // Use the fallback outside a project without creating a manifest.
-                    (package_manager_type, "default".into(), None, PackageManagerSource::Default)
+                    (
+                        package_manager_type,
+                        "default".into(),
+                        None,
+                        PackageManagerSource::CallerFamily,
+                    )
                 }
                 (Err(error), _) => return Err(error.into()),
             };
@@ -440,7 +447,7 @@ impl PackageManagerBuilder {
         if package_manager_type == PackageManagerType::Npm
             && matches!(
                 source,
-                PackageManagerSource::LockfileOrConfig | PackageManagerSource::Default
+                PackageManagerSource::LockfileOrConfig | PackageManagerSource::CallerFamily
             )
         {
             return resolve_npm_from_path(&self.cwd).await;
@@ -456,7 +463,7 @@ impl PackageManagerBuilder {
             .await
             .map(|(package_manager, _)| package_manager);
             // Nothing selected this family, so the npm that ships with Node.js will do.
-            if source == PackageManagerSource::Default
+            if source == PackageManagerSource::CallerFamily
                 && matches!(
                     result,
                     Err(Error::PackageManagerNotInstalled(_)
@@ -835,7 +842,7 @@ fn get_package_manager_from_workspace_files(
 
     // if default is specified, use it
     if let Some(default) = default {
-        return Ok((default, version, None, PackageManagerSource::Default));
+        return Ok((default, version, None, PackageManagerSource::CallerFamily));
     }
 
     // unrecognized package manager, let user specify the package manager
@@ -3337,6 +3344,28 @@ mod tests {
                 assert_eq!(selected, want, "{this}: {case}");
             }
         }
+    }
+
+    /// The selection follows `origin`, not the label shown to users.
+    #[test]
+    fn environment_selection_ignores_the_display_label() {
+        let lockfile_selection = EnvironmentPackageManagerResolution {
+            package_manager_type: PackageManagerType::Pnpm,
+            version: "default".into(),
+            hash: None,
+            source: "pnpm-lock.yaml".into(),
+            origin: PackageManagerSource::LockfileOrConfig,
+            source_path: None,
+            project_root: None,
+        };
+        let selected = select_environment_package_manager(
+            Some(lockfile_selection),
+            Some((PackageManagerType::Pnpm, "10.18.0", None)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(selected.version, "10.18.0");
+        assert_eq!(selected.origin, PackageManagerSource::Default);
     }
 
     #[tokio::test]
